@@ -101,7 +101,9 @@ export interface BoardRow {
     growth_multiplier: number;
     maturity_multiplier: number;
     age_days: number | null;
+    evidence_multiplier: number;
   };
+  confidence: 'high' | 'medium' | 'low';
   farm_steps: string[];
 }
 
@@ -120,6 +122,8 @@ export interface RadarRow {
   implied_value_usd: number;
   growth_multiplier: number;
   maturity_multiplier: number;
+  confidence: 'high' | 'medium' | 'low';
+  model: { evidence_multiplier: number };
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -172,17 +176,37 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
+/**
+ * How much the snapshot's own record supports the value: a known listing day and a TVL of at least
+ * $100M count as evidence; a missing listing day or a thin TVL shrinks the value, never raises it.
+ */
+export function evidenceFor(protocol: SnapshotProtocol, age: number | null): number {
+  let m = 1;
+  if (age === null) m *= 0.85;
+  if (protocol.tvl_usd < 100_000_000) m *= 0.9;
+  if (protocol.change_7d === null) m *= 0.95;
+  return round4(m);
+}
+
+/** The confidence label the board shows, from the same evidence multiplier. */
+export function confidenceOf(evidenceMult: number): 'high' | 'medium' | 'low' {
+  if (evidenceMult >= 0.99) return 'high';
+  if (evidenceMult >= 0.8) return 'medium';
+  return 'low';
+}
+
 /** The three multipliers and the implied value one protocol gets under `model`. */
-export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: ModelConstants): { implied: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
+export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: ModelConstants): { implied: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null; evidenceMult: number } {
   const age = ageDays(asOf, protocol.listed_at);
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
   const growthMult = 1 + (growthPct / 100) * model.growth_weight;
   const ageForModel = age ?? model.unknown_age_days;
   const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+  const evidenceMult = evidenceFor(protocol, age);
   const base = protocol.tvl_usd * model.base_multiple;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult));
-  return { implied, growthPct, growthMult, maturityMult, age };
+  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * evidenceMult));
+  return { implied, growthPct, growthMult, maturityMult, age, evidenceMult };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -230,8 +254,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   for (const p of early) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => {
-    const { implied, growthPct, growthMult, maturityMult, age } = impliedValue(p, snapshot.as_of, model);
-    return { p, implied, growthPct, growthMult, maturityMult, age };
+    const { implied, growthPct, growthMult, maturityMult, age, evidenceMult } = impliedValue(p, snapshot.as_of, model);
+    return { p, implied, growthPct, growthMult, maturityMult, age, evidenceMult };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
@@ -255,8 +279,10 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       growth_multiplier: round4(s.growthMult),
       maturity_multiplier: round4(s.maturityMult),
       age_days: s.age,
+      evidence_multiplier: s.evidenceMult,
     },
-    farm_steps: farmSteps(s.p, s.age).map(stepText),
+    confidence: confidenceOf(s.evidenceMult),
+    farm_steps: farmSteps(s.p, s.age, snapshot.as_of).map(stepText),
   }));
 }
 
@@ -312,7 +338,14 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
  * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived from
  * the protocol's own record (category, chains, TVL, age), never from a hand-written list of names.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+/** A dollar figure for a farm step: $2.75B, $543.6M, $40K, read at a glance. */
+export function usdShort(n: number): string {
+  if (n >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
+  return `$${Math.round(n / 1e3)}K`;
+}
+
+export function farmSteps(p: SnapshotProtocol, age: number | null, asOf: string): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
@@ -342,6 +375,11 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       text: `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.`,
       cost: 'no fee to check, and never pay to claim',
       time: '10 minutes',
+    },
+    {
+      text: `Set an exit line from the snapshot: as of ${asOf}, ${p.name} holds ${usdShort(p.tvl_usd)} of TVL. Close the position if its TVL falls below ${usdShort(p.tvl_usd * 0.7)}, a 30% drop, and check its page each week.`,
+      cost: `about $${capital >= 150 ? 10 : 5} of gas to unwind`,
+      time: '20 minutes to close, plus one weekly check',
     },
     {
       text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
@@ -384,6 +422,8 @@ export function radarRow(row: BoardRow): RadarRow {
     implied_value_usd: row.implied_value_usd,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
+    confidence: row.confidence,
+    model: { evidence_multiplier: row.model.evidence_multiplier },
   };
 }
 
